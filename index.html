@@ -1,0 +1,2331 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0b14">
+<title>Flow — Eros Play</title>
+<script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+html {
+  width:100%;
+  min-height:100%;
+  min-height:100dvh;
+  min-height:100svh;
+  background:#0a0b14;
+  -webkit-tap-highlight-color:transparent;
+}
+body {
+  width:100%;
+  min-height:100%;
+  min-height:100dvh;
+  min-height:100svh;
+  min-height:-webkit-fill-available;
+  background:#0a0b14;
+  overflow:hidden;
+  overscroll-behavior:none;
+  touch-action:none;
+  -webkit-tap-highlight-color:transparent;
+}
+#game-root {
+  position:fixed;
+  left:0; top:0; right:0; bottom:0;
+  width:100%;
+  height:100%;
+  min-height:100dvh;
+  min-height:100svh;
+  min-height:-webkit-fill-available;
+  margin:0;
+  padding:max(0px, env(safe-area-inset-top, 0px)) max(0px, env(safe-area-inset-right, 0px)) max(0px, env(safe-area-inset-bottom, 0px)) max(0px, env(safe-area-inset-left, 0px));
+  box-sizing:border-box;
+  touch-action:none;
+  overscroll-behavior:none;
+  overflow:hidden;
+}
+#game-root canvas { display:block; margin:0 auto; vertical-align:top; }
+</style>
+</head>
+<body>
+<div id="game-root" role="application" aria-label="Flow game"></div>
+<script>
+'use strict';
+
+// ============================================================================
+// FLOW — Connect dots without crossing. Fill the grid. Eros Play.
+// ============================================================================
+
+const GW = 720, GH = 1280;
+
+// ---------- COLOR SYSTEM ----------
+const C = {
+  bg:        0x0a0b14,    // page canvas (Dots-style navy)
+  bgPanel:   0x121420,    // raised panels / board chrome
+  surface:   0x121420,
+  text:      0xe8eaf0,    // primary label
+  textMid:   0x9ca3b8,
+  textLight: 0x6b7289,
+  border:    0x2a3148,
+  borderLt:  0x1e2436,
+  cellEmpty: 0x161925,
+  cellInner: 0x141824,
+  primary:   0x4263eb,
+  primaryD:  0x2c4ad9,
+  success:   0x12b886,
+  danger:    0xfa5252,
+};
+const HC = {
+  bg:'#0a0b14', bgPanel:'#121420',
+  text:'#e8eaf0', textMid:'#9ca3b8', textLight:'#6b7289',
+  primary:'#4263eb', success:'#12b886', danger:'#fa5252',
+  white:'#ffffff',
+};
+
+// 8 vibrant flow colors (Flow Free classic-ish palette)
+const FLOW_COLORS = [
+  { name:'Red',     hex:0xfa5252, css:'#fa5252' },
+  { name:'Blue',    hex:0x4263eb, css:'#4263eb' },
+  { name:'Green',   hex:0x40c057, css:'#40c057' },
+  { name:'Yellow',  hex:0xfab005, css:'#fab005' },
+  { name:'Orange',  hex:0xfd7e14, css:'#fd7e14' },
+  { name:'Cyan',    hex:0x15aabf, css:'#15aabf' },
+  { name:'Magenta', hex:0xe64980, css:'#e64980' },
+  { name:'Purple',  hex:0x7950f2, css:'#7950f2' },
+];
+
+// ---------- LEVEL PACKS ----------
+// 30 levels split across 4 packs of increasing difficulty
+const LEVEL_PACKS = [
+  { name:'Starter',  size:5, colors:5, count:8 },
+  { name:'Easy',     size:6, colors:5, count:8 },
+  { name:'Medium',   size:7, colors:6, count:8 },
+  { name:'Hard',     size:8, colors:7, count:6 },
+];
+
+// Build flat level list
+function buildLevelList(){
+  const levels = [];
+  let lvlIdx = 0;
+  for(const pack of LEVEL_PACKS){
+    for(let i=0; i<pack.count; i++){
+      levels.push({
+        id: lvlIdx++,
+        size: pack.size,
+        colors: pack.colors,
+        seed: 1000 + lvlIdx * 1357,
+        packName: pack.name,
+      });
+    }
+  }
+  return levels;
+}
+const LEVELS = buildLevelList();
+
+// ---------- LEVEL GENERATOR ----------
+function generateLevel(size, numColors, seed){
+  let s = seed || Math.floor(Math.random()*1e9);
+  const rng = () => { s = (s * 1664525 + 1013904223) >>> 0; return s / 0xFFFFFFFF; };
+  const ri = (n) => Math.floor(rng() * n);
+  const shuffle = (a) => { for(let i=a.length-1;i>0;i--){ const j=ri(i+1); [a[i],a[j]]=[a[j],a[i]]; } return a; };
+
+  const totalCells = size * size;
+  const targetLen = Math.floor(totalCells / numColors);
+  const minLen = Math.max(3, targetLen - 2);
+  const maxLen = targetLen + 3;
+
+  const inBounds = (r,c) => r>=0 && r<size && c>=0 && c<size;
+  const dirs = [[-1,0],[1,0],[0,-1],[0,1]];
+
+  function tryGenerate(){
+    const grid = Array.from({length:size}, () => Array(size).fill(-1));
+    const paths = [];
+    const unfilledCells = () => {
+      const cells = [];
+      for(let r=0;r<size;r++) for(let c=0;c<size;c++) if(grid[r][c] === -1) cells.push([r,c]);
+      return cells;
+    };
+    const remainingConnected = () => {
+      const unfilled = unfilledCells();
+      if(unfilled.length === 0) return true;
+      const seen = new Set();
+      const stack = [unfilled[0]];
+      seen.add(unfilled[0][0]+','+unfilled[0][1]);
+      while(stack.length){
+        const [r,c] = stack.pop();
+        for(const [dr,dc] of dirs){
+          const nr=r+dr, nc=c+dc;
+          const k = nr+','+nc;
+          if(inBounds(nr,nc) && grid[nr][nc] === -1 && !seen.has(k)){
+            seen.add(k); stack.push([nr,nc]);
+          }
+        }
+      }
+      return seen.size === unfilled.length;
+    };
+
+    for(let colorIdx = 0; colorIdx < numColors; colorIdx++){
+      const isLast = colorIdx === numColors - 1;
+      const cellsLeft = unfilledCells().length;
+      const remainingColors = numColors - colorIdx;
+      const thisTarget = isLast ? cellsLeft : Math.min(maxLen, Math.max(minLen, Math.round(cellsLeft / remainingColors)));
+
+      if(isLast){
+        const remaining = unfilledCells();
+        if(remaining.length < 2) return null;
+        const endpoints = remaining.filter(([r,c]) => {
+          let n = 0;
+          for(const [dr,dc] of dirs){
+            const nr=r+dr, nc=c+dc;
+            if(inBounds(nr,nc) && grid[nr][nc] === -1) n++;
+          }
+          return n === 1;
+        });
+        const starts = shuffle(endpoints.length > 0 ? endpoints : [remaining[ri(remaining.length)]]);
+        let foundPath = null;
+        for(const start of starts){
+          const path = [];
+          const visited = new Set();
+          // Use iterative DFS with explicit stack to avoid recursion depth issues
+          const stack = [{ r:start[0], c:start[1], childrenTried:false, nexts:null }];
+          visited.add(start[0]+','+start[1]);
+          path.push([start[0], start[1]]);
+          while(stack.length){
+            const top = stack[stack.length-1];
+            if(path.length === remaining.length){
+              foundPath = path.slice();
+              break;
+            }
+            if(!top.childrenTried){
+              top.nexts = shuffle(dirs.map(([dr,dc]) => [top.r+dr, top.c+dc]).filter(([nr,nc]) =>
+                inBounds(nr,nc) && grid[nr][nc] === -1 && !visited.has(nr+','+nc)
+              ));
+              top.childrenTried = true;
+            }
+            if(top.nexts.length){
+              const [nr,nc] = top.nexts.pop();
+              visited.add(nr+','+nc);
+              path.push([nr,nc]);
+              stack.push({ r:nr, c:nc, childrenTried:false, nexts:null });
+            } else {
+              const last = path.pop();
+              visited.delete(last[0]+','+last[1]);
+              stack.pop();
+            }
+          }
+          if(foundPath) break;
+        }
+        if(!foundPath) return null;
+        for(const [r,c] of foundPath) grid[r][c] = colorIdx;
+        paths.push(foundPath);
+      } else {
+        const remaining = unfilledCells();
+        if(remaining.length < thisTarget) return null;
+        const sorted = remaining.map(([r,c]) => {
+          let n = 0;
+          for(const [dr,dc] of dirs){
+            const nr=r+dr, nc=c+dc;
+            if(inBounds(nr,nc) && grid[nr][nc] === -1) n++;
+          }
+          return { cell:[r,c], deg:n };
+        }).sort((a,b) => a.deg - b.deg);
+
+        let success = false;
+        for(let attempt=0; attempt<8 && !success; attempt++){
+          const start = sorted[Math.min(attempt, sorted.length-1)].cell;
+          const path = [start];
+          grid[start[0]][start[1]] = colorIdx;
+          let cur = start;
+
+          while(path.length < thisTarget){
+            const neighbors = [];
+            for(const [dr,dc] of dirs){
+              const nr=cur[0]+dr, nc=cur[1]+dc;
+              if(inBounds(nr,nc) && grid[nr][nc] === -1){
+                grid[nr][nc] = colorIdx;
+                const ok = remainingConnected();
+                grid[nr][nc] = -1;
+                if(ok) neighbors.push([nr,nc]);
+              }
+            }
+            if(neighbors.length === 0) break;
+            const scored = neighbors.map(([nr,nc]) => {
+              let openN = 0;
+              for(const [dr,dc] of dirs){
+                const r2=nr+dr, c2=nc+dc;
+                if(inBounds(r2,c2) && grid[r2][c2] === -1) openN++;
+              }
+              return { cell:[nr,nc], deg:openN };
+            });
+            const pick = ri(neighbors.length) === 0
+              ? scored.sort((a,b)=>a.deg-b.deg)[0].cell
+              : scored[ri(scored.length)].cell;
+            grid[pick[0]][pick[1]] = colorIdx;
+            path.push(pick);
+            cur = pick;
+          }
+
+          if(path.length >= minLen && remainingConnected()){
+            paths.push(path);
+            success = true;
+          } else {
+            for(const [r,c] of path) grid[r][c] = -1;
+          }
+        }
+        if(!success) return null;
+      }
+    }
+
+    // Validate: endpoints not adjacent
+    for(const path of paths){
+      const a = path[0], b = path[path.length-1];
+      if(Math.abs(a[0]-b[0]) + Math.abs(a[1]-b[1]) === 1) return null;
+    }
+
+    return { grid, paths };
+  }
+
+  for(let attempt=0; attempt<300; attempt++){
+    const result = tryGenerate();
+    if(result) return result;
+  }
+  return null;
+}
+
+// ---------- AUDIO ----------
+const Sfx = {
+  ctx:null, muted:false,
+  init(){ try{ this.ctx = new (window.AudioContext||window.webkitAudioContext)(); }catch(e){} },
+  resume(){ if(this.ctx && this.ctx.state === 'suspended') this.ctx.resume(); },
+  _p(freq, dur, type='sine', vol=0.16){
+    if(this.muted || !this.ctx) return;
+    try{
+      const o=this.ctx.createOscillator(), g=this.ctx.createGain();
+      o.connect(g); g.connect(this.ctx.destination);
+      o.type=type; o.frequency.value=freq;
+      g.gain.setValueAtTime(vol,this.ctx.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.001,this.ctx.currentTime+dur);
+      o.start(); o.stop(this.ctx.currentTime+dur);
+    }catch(e){}
+  },
+  tap()    { this._p(720,0.05,'sine',0.14); },
+  start()  { this._p(440,0.05,'sine',0.16); },
+  draw()   { this._p(540 + Math.random()*60, 0.025,'sine',0.06); },
+  connect(){ [659,880].forEach((f,i)=> setTimeout(()=>this._p(f,0.10,'triangle',0.16),i*60)); },
+  disconn(){ this._p(300,0.06,'sine',0.10); },
+  invalid(){ this._p(180,0.10,'sawtooth',0.10); },
+  star()   { [880,1100,1320].forEach((f,i)=> setTimeout(()=>this._p(f,0.18,'sine',0.16),i*120)); },
+  victory(){ [523,659,784,1047,1319].forEach((f,i)=> setTimeout(()=>this._p(f,0.30,'triangle',0.18),i*100)); },
+};
+
+// ---------- SAVE ----------
+const Save = {
+  KEY:'flow_v1',
+  data:null,
+  load(){
+    try{ this.data = JSON.parse(localStorage.getItem(this.KEY)) || this.fresh(); }
+    catch(e){ this.data = this.fresh(); }
+  },
+  fresh(){ return { stars:{}, perfect:{}, sound:true, lastLvl:0, tutDone:false }; },
+  write(){ try{ localStorage.setItem(this.KEY, JSON.stringify(this.data)); }catch(e){} },
+  totalStars(){
+    return Object.values(this.data.stars).reduce((a,b) => a+b, 0);
+  },
+  isUnlocked(idx){
+    if(idx === 0) return true;
+    return (this.data.stars[idx-1] || 0) > 0;
+  },
+};
+
+// ============================================================================
+// BOOT
+// ============================================================================
+class BootScene extends Phaser.Scene {
+  constructor(){ super('Boot'); }
+  create(){
+    Sfx.init();
+    Save.load();
+    Sfx.muted = !Save.data.sound;
+
+    // Make star textures using Canvas 2D
+    this.makeStar('star_on', 64, '#fab005', '#c4860a');
+    this.makeStar('star_off', 64, '#4a5568', '#3d4558');
+
+    // Lock icon
+    this.makeLockIcon('lock_icon', 36);
+
+    this.scene.start('Menu');
+  }
+
+  makeStar(key, size, fillCol, shadowCol){
+    const canvas = document.createElement('canvas');
+    canvas.width = size; canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const cx = size/2, cy = size/2;
+    const outerR = size/2 - 2, innerR = outerR * 0.42;
+    const pts = 5, step = Math.PI / pts;
+    ctx.fillStyle = shadowCol;
+    ctx.beginPath();
+    for(let i=0;i<pts*2;i++){
+      const R = i%2===0 ? outerR : innerR;
+      const a = i * step - Math.PI/2;
+      const x = cx + R*Math.cos(a), y = cy + 1 + R*Math.sin(a);
+      if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = fillCol;
+    ctx.beginPath();
+    for(let i=0;i<pts*2;i++){
+      const R = i%2===0 ? outerR : innerR;
+      const a = i * step - Math.PI/2;
+      const x = cx + R*Math.cos(a), y = cy + R*Math.sin(a);
+      if(i===0) ctx.moveTo(x,y); else ctx.lineTo(x,y);
+    }
+    ctx.closePath(); ctx.fill();
+    this.textures.addCanvas(key, canvas);
+  }
+
+  makeLockIcon(key, size){
+    const canvas = document.createElement('canvas');
+    canvas.width = size; canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const cx = size/2, cy = size/2;
+    // Shackle
+    ctx.strokeStyle = '#9ca3b8';
+    ctx.lineWidth = 4;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(cx, cy - 2, 8, Math.PI, 0);
+    ctx.stroke();
+    // Body
+    ctx.fillStyle = '#9ca3b8';
+    ctx.beginPath();
+    ctx.roundRect(cx-11, cy+5, 22, 14, 3);
+    ctx.fill();
+    // Keyhole
+    ctx.fillStyle = '#121420';
+    ctx.beginPath();
+    ctx.arc(cx, cy+10, 2, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillRect(cx-1, cy+10, 2, 5);
+    this.textures.addCanvas(key, canvas);
+  }
+}
+
+// ============================================================================
+// MENU SCENE — title + level select
+// ============================================================================
+class MenuScene extends Phaser.Scene {
+  constructor(){ super('Menu'); }
+
+  create(){
+    this.cameras.main.fadeIn(280, 10, 11, 20);
+    this.cameras.main.setBackgroundColor(HC.bg);
+
+    // First-time tutorial auto-launch
+    if(!Save.data.tutDone){
+      this.time.delayedCall(100, () => {
+        this.scene.start('Tutorial');
+      });
+      return;
+    }
+
+    this.scrollY = 0;
+    this.maxScrollY = 0;
+
+    this.buildHeader();
+    this.buildLevelGrid();
+    this.buildFooter();
+
+    // Touch scrolling for level grid
+    this.input.on('pointerdown', (p) => {
+      if(p.y > 280 && p.y < 1100){
+        this.dragStartY = p.y;
+        this.dragStartScrollY = this.scrollY;
+        this.isDragging = true;
+        this.dragMoved = false;
+      }
+    });
+    this.input.on('pointermove', (p) => {
+      if(this.isDragging){
+        const dy = p.y - this.dragStartY;
+        if(Math.abs(dy) > 5) this.dragMoved = true;
+        this.scrollY = Phaser.Math.Clamp(this.dragStartScrollY - dy, 0, this.maxScrollY);
+        this.applyScroll();
+      }
+    });
+    this.input.on('pointerup', () => {
+      this.isDragging = false;
+    });
+  }
+
+  buildHeader(){
+    const headerH = 240;
+    const g = this.add.graphics();
+    g.fillStyle(C.bgPanel, 1);
+    g.fillRect(0, 0, GW, headerH);
+    g.lineStyle(1, C.border, 1);
+    g.lineBetween(0, headerH, GW, headerH);
+    g.setDepth(20);
+
+    // Title
+    this.add.text(GW/2, 75, 'FLOW', {
+      fontSize:'76px', fontFamily:'"Segoe UI", -apple-system, Arial, sans-serif', fontStyle:'bold',
+      color:HC.text, letterSpacing:8,
+    }).setOrigin(0.5).setDepth(21);
+
+    // Subtitle
+    this.add.text(GW/2, 130, 'connect • fill • solve', {
+      fontSize:'22px', fontFamily:'"Segoe UI", -apple-system, Arial, sans-serif',
+      color:HC.textLight, letterSpacing:3,
+    }).setOrigin(0.5).setDepth(21);
+
+    // Stat strip
+    const totalStars = Save.totalStars();
+    const totalLevels = LEVELS.length;
+    const completedLevels = Object.keys(Save.data.stars).length;
+
+    this.add.image(GW/2 - 110, 190, 'star_on').setDisplaySize(28, 28).setDepth(21);
+    this.add.text(GW/2 - 88, 190, `${totalStars}/${totalLevels*3}`, {
+      fontSize:'24px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0, 0.5).setDepth(21);
+
+    this.add.text(GW/2 + 60, 190, `${completedLevels}/${totalLevels} solved`, {
+      fontSize:'20px', fontFamily:'"Segoe UI", Arial, sans-serif',
+      color:HC.textMid,
+    }).setOrigin(0, 0.5).setDepth(21);
+  }
+
+  buildLevelGrid(){
+    // Container that we move to scroll
+    this.gridContainer = this.add.container(0, 0).setDepth(5);
+
+    const cols = 4;
+    const cellW = 130;
+    const cellH = 130;
+    const cellGap = 22;
+    const totalRowW = cols * cellW + (cols-1) * cellGap;
+    const startX = GW/2 - totalRowW/2 + cellW/2;
+
+    let y = 280;
+    let lvlIdx = 0;
+
+    // "How to play" tutorial replay card at the top
+    const tutCardY = y;
+    const tutCard = this.makeTutorialCard(GW/2, tutCardY, GW - 120, 80);
+    this.gridContainer.add(tutCard);
+    y += 110;
+
+    for(const pack of LEVEL_PACKS){
+      // Pack header
+      const hdr = this.add.text(startX - cellW/2, y, pack.name, {
+        fontSize:'24px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+        color:HC.text, letterSpacing:1,
+      }).setOrigin(0, 0.5);
+      const hdrSub = this.add.text(GW - startX + cellW/2, y, `${pack.size}×${pack.size} • ${pack.colors} colors`, {
+        fontSize:'17px', fontFamily:'"Segoe UI", Arial, sans-serif',
+        color:HC.textLight,
+      }).setOrigin(1, 0.5);
+      this.gridContainer.add([hdr, hdrSub]);
+      y += 50;
+
+      const packStart = lvlIdx;
+      const packEnd = lvlIdx + pack.count;
+      for(let i = packStart; i < packEnd; i++){
+        const localIdx = i - packStart;
+        const row = Math.floor(localIdx / cols);
+        const col = localIdx % cols;
+        const cx = startX + col * (cellW + cellGap);
+        const cy = y + row * (cellH + cellGap);
+        this.makeLevelCard(cx, cy, cellW, cellH, i);
+      }
+
+      const rows = Math.ceil(pack.count / cols);
+      y += rows * (cellH + cellGap) + 30;
+      lvlIdx += pack.count;
+    }
+
+    // Compute max scroll based on bottom of last row
+    const bottomLimit = 1100;
+    const contentBottom = y + 30;
+    this.maxScrollY = Math.max(0, contentBottom - bottomLimit);
+
+    // Apply masking so content above/below the scroll area is hidden
+    const mask = this.make.graphics();
+    mask.fillStyle(0xffffff);
+    mask.fillRect(0, 240, GW, 870);  // visible scroll area
+    this.gridContainer.setMask(mask.createGeometryMask());
+  }
+
+  makeTutorialCard(cx, cy, w, h){
+    const cont = this.add.container(cx, cy);
+    const g = this.add.graphics();
+    // Card with subtle blue tint so it stands out from regular level cards
+    g.fillStyle(0x000000, 0.04);
+    g.fillRoundedRect(-w/2+1, -h/2+3, w, h, 14);
+    g.fillStyle(0x1c2740, 1);
+    g.fillRoundedRect(-w/2, -h/2, w, h, 14);
+    g.lineStyle(1.5, C.primary, 0.4);
+    g.strokeRoundedRect(-w/2, -h/2, w, h, 14);
+    cont.add(g);
+
+    // Icon - a stylized question/info circle
+    const iconCont = this.add.container(-w/2 + 50, 0);
+    const iconBg = this.add.graphics();
+    iconBg.fillStyle(C.primary, 1);
+    iconBg.fillCircle(0, 0, 24);
+    const iconTxt = this.add.text(0, 0, '?', {
+      fontSize:'30px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.white,
+    }).setOrigin(0.5);
+    iconCont.add([iconBg, iconTxt]);
+    cont.add(iconCont);
+
+    // Text
+    const titleTxt = this.add.text(-w/2 + 95, -12, 'How to Play', {
+      fontSize:'22px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0, 0.5);
+    const subTxt = this.add.text(-w/2 + 95, 16, 'Replay the tutorial', {
+      fontSize:'16px', fontFamily:'"Segoe UI", Arial, sans-serif',
+      color:HC.textMid,
+    }).setOrigin(0, 0.5);
+    cont.add([titleTxt, subTxt]);
+
+    // Chevron
+    const chevron = this.add.text(w/2 - 30, 0, '›', {
+      fontSize:'40px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.textLight,
+    }).setOrigin(0.5);
+    cont.add(chevron);
+
+    // Click handler
+    const hit = this.add.zone(0, 0, w, h).setInteractive();
+    hit.on('pointerdown', () => {
+      if(this.dragMoved) return;
+      this.tweens.add({ targets:cont, scale:0.97, duration:60 });
+    });
+    hit.on('pointerup', () => {
+      this.tweens.add({ targets:cont, scale:1.0, duration:90 });
+      if(this.dragMoved) return;
+      Sfx.tap();
+      Sfx.resume();
+      this.cameras.main.fadeOut(220, 10, 11, 20);
+      this.cameras.main.once('camerafadeoutcomplete', () => {
+        this.scene.start('Tutorial');
+      });
+    });
+    cont.add(hit);
+    return cont;
+  }
+
+  makeLevelCard(cx, cy, w, h, lvlIdx){
+    const lvl = LEVELS[lvlIdx];
+    const unlocked = Save.isUnlocked(lvlIdx);
+    const stars = Save.data.stars[lvlIdx] || 0;
+    const isPerfect = Save.data.perfect[lvlIdx];
+
+    const cont = this.add.container(cx, cy);
+    cont.lvlIdx = lvlIdx;
+    cont._origY = cy;
+
+    const g = this.add.graphics();
+    // Card shadow
+    g.fillStyle(0x000000, 0.04);
+    g.fillRoundedRect(-w/2+1, -h/2+3, w, h, 16);
+    // Card body
+    g.fillStyle(unlocked ? C.bgPanel : 0x161b28, 1);
+    g.fillRoundedRect(-w/2, -h/2, w, h, 16);
+    // Border
+    g.lineStyle(1.5, unlocked ? (stars > 0 ? FLOW_COLORS[lvlIdx % FLOW_COLORS.length].hex : C.border) : C.border, unlocked && stars > 0 ? 0.4 : 1);
+    g.strokeRoundedRect(-w/2, -h/2, w, h, 16);
+
+    cont.add(g);
+
+    if(unlocked){
+      // Level number
+      const numTxt = this.add.text(0, -22, ''+(lvlIdx+1), {
+        fontSize:'42px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+        color: stars > 0 ? FLOW_COLORS[lvlIdx % FLOW_COLORS.length].css : HC.text,
+      }).setOrigin(0.5);
+      cont.add(numTxt);
+
+      // Stars row
+      const sSize = 20;
+      const sGap = 4;
+      const startX = -((sSize*3 + sGap*2)/2) + sSize/2;
+      for(let s=0; s<3; s++){
+        const star = this.add.image(startX + s*(sSize+sGap), 32, s < stars ? 'star_on' : 'star_off')
+          .setDisplaySize(sSize, sSize);
+        cont.add(star);
+      }
+    } else {
+      // Lock icon
+      const lock = this.add.image(0, -10, 'lock_icon').setDisplaySize(32, 36);
+      cont.add(lock);
+      const lvlTxt = this.add.text(0, 28, ''+(lvlIdx+1), {
+        fontSize:'18px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+        color:HC.textLight,
+      }).setOrigin(0.5);
+      cont.add(lvlTxt);
+    }
+
+    if(unlocked){
+      const hit = this.add.zone(0, 0, w, h).setInteractive();
+      hit.on('pointerdown', () => {
+        if(this.dragMoved) return;
+        this.tweens.add({ targets:cont, scale:0.94, duration:60 });
+      });
+      hit.on('pointerup', () => {
+        this.tweens.add({ targets:cont, scale:1.0, duration:90 });
+        if(this.dragMoved) return;
+        Sfx.tap();
+        Sfx.resume();
+        this.cameras.main.fadeOut(220, 10, 11, 20);
+        this.cameras.main.once('camerafadeoutcomplete', () => {
+          this.scene.start('Game', { lvlIdx });
+        });
+      });
+      cont.add(hit);
+    }
+
+    this.gridContainer.add(cont);
+  }
+
+  applyScroll(){
+    this.gridContainer.y = -this.scrollY;
+  }
+
+  buildFooter(){
+    const g = this.add.graphics();
+    g.fillStyle(C.bgPanel, 1);
+    g.fillRect(0, 1100, GW, 180);
+    g.lineStyle(1, C.border, 1);
+    g.lineBetween(0, 1100, GW, 1100);
+    g.setDepth(20);
+
+    // Sound toggle
+    const soundLabel = Save.data.sound ? '♪' : 'X';
+    this.soundBtn = this.makeIconButton(GW/2 - 80, 1175, 56, soundLabel, () => {
+      Save.data.sound = !Save.data.sound;
+      Sfx.muted = !Save.data.sound;
+      Save.write();
+      this.soundBtn.label.setText(Save.data.sound ? '♪' : 'X');
+      Sfx.tap();
+    });
+
+    // Reset button
+    this.makeIconButton(GW/2 + 80, 1175, 56, '↻', () => {
+      this.showResetConfirm();
+    });
+
+    // Footer credit
+    this.add.text(GW/2, 1240, 'Eros Play', {
+      fontSize:'16px', fontFamily:'"Segoe UI", Arial, sans-serif',
+      color:HC.textLight,
+    }).setOrigin(0.5).setDepth(21);
+  }
+
+  makeIconButton(cx, cy, size, label, onClick){
+    const cont = this.add.container(cx, cy).setDepth(22);
+    const g = this.add.graphics();
+    g.fillStyle(C.bgPanel, 1); g.fillRoundedRect(-size/2, -size/2, size, size, 14);
+    g.lineStyle(1.5, C.border, 1); g.strokeRoundedRect(-size/2, -size/2, size, size, 14);
+    const txt = this.add.text(0, 0, label, {
+      fontSize:'24px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0.5);
+    cont.add([g, txt]);
+    cont.label = txt;
+    g.setInteractive(new Phaser.Geom.Rectangle(-size/2, -size/2, size, size), Phaser.Geom.Rectangle.Contains);
+    g.on('pointerdown', () => this.tweens.add({ targets:cont, scale:0.92, duration:50 }));
+    g.on('pointerup', () => { this.tweens.add({ targets:cont, scale:1.0, duration:90 }); onClick && onClick(); });
+    return cont;
+  }
+
+  showResetConfirm(){
+    const overlay = this.add.rectangle(GW/2, GH/2, GW, GH, 0x1a1d2e, 0.55).setDepth(500);
+    const cont = this.add.container(GW/2, GH/2).setDepth(501);
+    const w = 500, h = 280;
+    const g = this.add.graphics();
+    g.fillStyle(0x000000, 0.10); g.fillRoundedRect(-w/2+2, -h/2+4, w, h, 18);
+    g.fillStyle(C.bgPanel, 1); g.fillRoundedRect(-w/2, -h/2, w, h, 18);
+    const title = this.add.text(0, -80, 'Reset progress?', {
+      fontSize:'26px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0.5);
+    const sub = this.add.text(0, -36, 'All stars and saved levels will be erased.', {
+      fontSize:'17px', fontFamily:'"Segoe UI", Arial, sans-serif',
+      color:HC.textMid, wordWrap:{ width:w-60 }, align:'center',
+    }).setOrigin(0.5);
+
+    cont.add([g, title, sub]);
+    cont.setScale(0.8).setAlpha(0);
+    this.tweens.add({ targets:cont, scale:1, alpha:1, duration:200, ease:'Back.easeOut' });
+
+    const cancelBtn = this.makePanelBtn(-110, 60, 180, 60, 'CANCEL', false, () => {
+      this.tweens.add({ targets:[overlay, cont], alpha:0, duration:150,
+        onComplete: () => { overlay.destroy(); cont.destroy(); }});
+    });
+    const confirmBtn = this.makePanelBtn(110, 60, 180, 60, 'RESET', true, () => {
+      Save.data = Save.fresh();
+      Save.write();
+      Sfx.tap();
+      overlay.destroy(); cont.destroy();
+      this.scene.restart();
+    }, C.danger);
+    cont.add([cancelBtn, confirmBtn]);
+  }
+
+  makePanelBtn(cx, cy, w, h, label, primary, onClick, bgCol){
+    const cont = this.add.container(cx, cy);
+    const g = this.add.graphics();
+    const fillCol = primary ? (bgCol || C.primary) : C.bgPanel;
+    const strokeCol = primary ? (bgCol || C.primary) : C.border;
+    g.fillStyle(fillCol, 1); g.fillRoundedRect(-w/2, -h/2, w, h, 12);
+    g.lineStyle(1.5, strokeCol, 1); g.strokeRoundedRect(-w/2, -h/2, w, h, 12);
+    const txt = this.add.text(0, 0, label, {
+      fontSize:'20px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color: primary ? HC.white : HC.text,
+    }).setOrigin(0.5);
+    cont.add([g, txt]);
+    g.setInteractive(new Phaser.Geom.Rectangle(-w/2, -h/2, w, h), Phaser.Geom.Rectangle.Contains);
+    g.on('pointerdown', () => this.tweens.add({ targets:cont, scale:0.95, duration:50 }));
+    g.on('pointerup', () => { this.tweens.add({ targets:cont, scale:1.0, duration:90 }); Sfx.tap(); onClick && onClick(); });
+    return cont;
+  }
+}
+
+// ============================================================================
+// GAME SCENE — Flow gameplay
+// ============================================================================
+class GameScene extends Phaser.Scene {
+  constructor(){ super('Game'); }
+
+  init(data){
+    this.lvlIdx = data.lvlIdx || 0;
+  }
+
+  create(){
+    this.cameras.main.fadeIn(220, 10, 11, 20);
+    this.cameras.main.setBackgroundColor(HC.bg);
+
+    // Reset stale instance state from any previous run of this scene
+    this.endpointSprites = null;
+    this.connectedText = null;
+    this.progressBar = null;
+    this.pathLayer = null;
+    this.dotLayer = null;
+
+    const lvlInfo = LEVELS[this.lvlIdx];
+    this.lvlInfo = lvlInfo;
+
+    // Generate level (deterministic from seed)
+    let attemptResult = null;
+    let triedSeed = lvlInfo.seed;
+    for(let bump = 0; bump < 10 && !attemptResult; bump++){
+      attemptResult = generateLevel(lvlInfo.size, lvlInfo.colors, triedSeed + bump * 7919);
+    }
+    if(!attemptResult){
+      // Fallback: very simple
+      attemptResult = generateLevel(5, 4, 1);
+    }
+    this.solution = attemptResult;
+    this.gridSize = lvlInfo.size;
+
+    // Endpoints from generator: first and last cell of each path
+    this.endpoints = this.solution.paths.map(p => [p[0], p[p.length-1]]);
+    this.numColors = this.endpoints.length;
+
+    // Player state: paths[colorIdx] = array of [r,c]
+    // Cell ownership: cellOwner[r][c] = colorIdx or -1
+    this.playerPaths = Array.from({length:this.numColors}, () => []);
+    this.cellOwner = Array.from({length:this.gridSize}, () => Array(this.gridSize).fill(-1));
+
+    this.activeColor = -1;
+    this.gameWon = false;
+    this.moveCount = 0;
+    this.bestPossible = this.gridSize * this.gridSize;  // perfect = fill grid
+
+    this.buildBackground();
+    this.buildHeader();
+    this.buildBoard();
+    this.buildFooter();
+
+    // Initial progress paint (now that board state is ready)
+    this.updateProgress();
+
+    // Input
+    this.input.on('pointerdown', (p) => this.onPointerDown(p));
+    this.input.on('pointermove', (p) => this.onPointerMove(p));
+    this.input.on('pointerup', (p) => this.onPointerUp(p));
+  }
+
+  buildBackground(){
+    const g = this.add.graphics();
+    g.fillStyle(C.bg, 1);
+    g.fillRect(0, 0, GW, GH);
+  }
+
+  buildHeader(){
+    const headerH = 200;
+    const g = this.add.graphics().setDepth(20);
+    g.fillStyle(C.bgPanel, 1);
+    g.fillRect(0, 0, GW, headerH);
+    g.lineStyle(1, C.border, 1);
+    g.lineBetween(0, headerH, GW, headerH);
+
+    // Back button
+    const backCont = this.add.container(60, 60).setDepth(21);
+    const bg = this.add.graphics();
+    bg.fillStyle(C.bgPanel, 1); bg.fillRoundedRect(-26, -26, 52, 52, 12);
+    bg.lineStyle(1.5, C.border, 1); bg.strokeRoundedRect(-26, -26, 52, 52, 12);
+    const arrow = this.add.text(0, -2, '←', {
+      fontSize:'28px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0.5);
+    backCont.add([bg, arrow]);
+    bg.setInteractive(new Phaser.Geom.Rectangle(-26, -26, 52, 52), Phaser.Geom.Rectangle.Contains);
+    bg.on('pointerdown', () => this.tweens.add({targets:backCont, scale:0.92, duration:50}));
+    bg.on('pointerup', () => {
+      this.tweens.add({targets:backCont, scale:1.0, duration:90});
+      Sfx.tap();
+      this.exitTo('Menu');
+    });
+
+    // Level info
+    this.add.text(GW/2, 50, 'LEVEL', {
+      fontSize:'15px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.textLight, letterSpacing:3,
+    }).setOrigin(0.5).setDepth(21);
+    this.add.text(GW/2, 84, ''+(this.lvlIdx+1), {
+      fontSize:'42px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0.5).setDepth(21);
+    this.add.text(GW/2, 122, this.lvlInfo.packName.toUpperCase(), {
+      fontSize:'14px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.textMid, letterSpacing:3,
+    }).setOrigin(0.5).setDepth(21);
+
+    // Stats: pipes / coverage (slightly inset to leave room for help button)
+    this.connectedText = this.add.text(GW - 130, 50, '0/'+this.numColors, {
+      fontSize:'30px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0.5).setDepth(21);
+    this.add.text(GW - 130, 80, 'PIPES', {
+      fontSize:'13px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.textLight, letterSpacing:2,
+    }).setOrigin(0.5).setDepth(21);
+
+    // Help button (?)
+    const helpCont = this.add.container(GW - 60, 60).setDepth(21);
+    const hbg = this.add.graphics();
+    hbg.fillStyle(C.bgPanel, 1); hbg.fillRoundedRect(-26, -26, 52, 52, 12);
+    hbg.lineStyle(1.5, C.border, 1); hbg.strokeRoundedRect(-26, -26, 52, 52, 12);
+    const hTxt = this.add.text(0, -2, '?', {
+      fontSize:'28px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.primary,
+    }).setOrigin(0.5);
+    helpCont.add([hbg, hTxt]);
+    hbg.setInteractive(new Phaser.Geom.Rectangle(-26, -26, 52, 52), Phaser.Geom.Rectangle.Contains);
+    hbg.on('pointerdown', () => this.tweens.add({targets:helpCont, scale:0.92, duration:50}));
+    hbg.on('pointerup', () => {
+      this.tweens.add({targets:helpCont, scale:1.0, duration:90});
+      Sfx.tap();
+      this.showHelpPopup();
+    });
+
+    // Progress bar
+    const pbY = 165;
+    const pbW = 600, pbH = 8;
+    const pbX = GW/2 - pbW/2;
+    g.fillStyle(C.borderLt, 1); g.fillRoundedRect(pbX, pbY, pbW, pbH, 4);
+    this.progressBar = this.add.graphics().setDepth(21);
+    this.progressBarX = pbX;
+    this.progressBarY = pbY;
+    this.progressBarW = pbW;
+    this.progressBarH = pbH;
+    this.updateProgress();
+  }
+
+  buildBoard(){
+    // Compute cell size from available area
+    const availSize = Math.min(GW - 80, 620);  // max 620px square board
+    this.cellSize = Math.floor(availSize / this.gridSize);
+    const boardW = this.cellSize * this.gridSize;
+    this.boardX = GW/2 - boardW/2;
+    this.boardY = 280;
+
+    // Board container background
+    const bgG = this.add.graphics().setDepth(1);
+    const padding = 12;
+    // Outer card shadow
+    bgG.fillStyle(0x000000, 0.04);
+    bgG.fillRoundedRect(this.boardX - padding + 1, this.boardY - padding + 3, boardW + padding*2, boardW + padding*2, 18);
+    // Outer card
+    bgG.fillStyle(C.bgPanel, 1);
+    bgG.fillRoundedRect(this.boardX - padding, this.boardY - padding, boardW + padding*2, boardW + padding*2, 18);
+    bgG.lineStyle(1.5, C.border, 1);
+    bgG.strokeRoundedRect(this.boardX - padding, this.boardY - padding, boardW + padding*2, boardW + padding*2, 18);
+
+    // Cell backgrounds + grid
+    const cellG = this.add.graphics().setDepth(2);
+    for(let r=0; r<this.gridSize; r++){
+      for(let c=0; c<this.gridSize; c++){
+        const x = this.boardX + c*this.cellSize;
+        const y = this.boardY + r*this.cellSize;
+        // Subtle cell - just a faint inner fill, grid lines do the work
+        cellG.fillStyle(C.cellInner, 1);
+        cellG.fillRect(x+1, y+1, this.cellSize-2, this.cellSize-2);
+      }
+    }
+
+    // Grid lines (light, sharp)
+    const gridG = this.add.graphics().setDepth(3);
+    gridG.lineStyle(1.5, C.border, 1);
+    for(let i=0; i<=this.gridSize; i++){
+      gridG.lineBetween(this.boardX + i*this.cellSize, this.boardY, this.boardX + i*this.cellSize, this.boardY + boardW);
+      gridG.lineBetween(this.boardX, this.boardY + i*this.cellSize, this.boardX + boardW, this.boardY + i*this.cellSize);
+    }
+
+    // Layer for path strokes (under dots)
+    this.pathLayer = this.add.graphics().setDepth(4);
+
+    // Layer for endpoint dots (above paths)
+    this.dotLayer = this.add.container(0, 0).setDepth(5);
+
+    // Render endpoint dots
+    this.endpointSprites = [];
+    for(let i=0; i<this.endpoints.length; i++){
+      const [a, b] = this.endpoints[i];
+      const colorHex = FLOW_COLORS[i % FLOW_COLORS.length].hex;
+      this.endpointSprites.push([
+        this.makeDot(a[0], a[1], colorHex),
+        this.makeDot(b[0], b[1], colorHex),
+      ]);
+    }
+  }
+
+  makeDot(r, c, colorHex){
+    const x = this.boardX + c * this.cellSize + this.cellSize/2;
+    const y = this.boardY + r * this.cellSize + this.cellSize/2;
+    const radius = this.cellSize * 0.36;
+
+    const cont = this.add.container(x, y);
+    cont.gridR = r;
+    cont.gridC = c;
+    cont.colorHex = colorHex;
+
+    const g = this.add.graphics();
+    // Soft outer halo
+    g.fillStyle(colorHex, 0.18);
+    g.fillCircle(0, 0, radius * 1.18);
+    // Main dot
+    g.fillStyle(colorHex, 1);
+    g.fillCircle(0, 0, radius);
+    // Subtle inner highlight
+    g.fillStyle(0xffffff, 0.18);
+    g.fillCircle(-radius*0.25, -radius*0.30, radius*0.30);
+    cont.add(g);
+
+    cont.dotGfx = g;
+    cont.connected = false;
+    this.dotLayer.add(cont);
+    return cont;
+  }
+
+  pulseDot(dotCont){
+    this.tweens.add({
+      targets: dotCont,
+      scale: 1.18,
+      duration: 140,
+      yoyo: true,
+      ease: 'Sine.easeOut',
+    });
+  }
+
+  cellAtPointer(p){
+    const px = p.worldX, py = p.worldY;
+    if(px < this.boardX || px >= this.boardX + this.cellSize * this.gridSize) return null;
+    if(py < this.boardY || py >= this.boardY + this.cellSize * this.gridSize) return null;
+    const c = Math.floor((px - this.boardX) / this.cellSize);
+    const r = Math.floor((py - this.boardY) / this.cellSize);
+    return [r, c];
+  }
+
+  isEndpoint(r, c){
+    for(let i=0; i<this.endpoints.length; i++){
+      const [a, b] = this.endpoints[i];
+      if((a[0]===r && a[1]===c) || (b[0]===r && b[1]===c)) return i;
+    }
+    return -1;
+  }
+
+  onPointerDown(p){
+    if(this.gameWon) return;
+    const cell = this.cellAtPointer(p);
+    if(!cell) return;
+    const [r, c] = cell;
+
+    Sfx.resume();
+
+    const epColor = this.isEndpoint(r, c);
+    if(epColor >= 0){
+      // Start fresh path from this endpoint
+      this.clearPath(epColor);
+      this.activeColor = epColor;
+      this.playerPaths[epColor] = [[r, c]];
+      this.cellOwner[r][c] = epColor;
+      this.lastDrawnCell = [r, c];
+      Sfx.start();
+      this.redrawAll();
+      this.updateProgress();
+      return;
+    }
+
+    // Tapping a non-endpoint cell: if it's part of an existing path, start dragging from there (truncate)
+    const owner = this.cellOwner[r][c];
+    if(owner >= 0){
+      // Find the index in that path; truncate to here
+      const path = this.playerPaths[owner];
+      const idx = path.findIndex(([pr,pc]) => pr === r && pc === c);
+      if(idx >= 0){
+        // Free the cells after this one
+        for(let i = idx+1; i<path.length; i++){
+          this.cellOwner[path[i][0]][path[i][1]] = -1;
+        }
+        path.splice(idx+1);
+        this.activeColor = owner;
+        this.lastDrawnCell = [r, c];
+        // Mark this color as no longer "connected" if it was
+        const epSprites = this.endpointSprites[owner];
+        if(epSprites[0].connected || epSprites[1].connected){
+          epSprites[0].connected = false;
+          epSprites[1].connected = false;
+        }
+        this.redrawAll();
+        this.updateProgress();
+      }
+    }
+  }
+
+  onPointerMove(p){
+    if(this.activeColor < 0 || this.gameWon) return;
+    const cell = this.cellAtPointer(p);
+    if(!cell) return;
+    const [r, c] = cell;
+
+    if(!this.lastDrawnCell) return;
+    const [lr, lc] = this.lastDrawnCell;
+    if(r === lr && c === lc) return;
+
+    // Must be adjacent to last cell
+    const adj = (Math.abs(r - lr) === 1 && c === lc) || (Math.abs(c - lc) === 1 && r === lr);
+    if(!adj) return;
+
+    const path = this.playerPaths[this.activeColor];
+
+    // Backtrack: if moving back to second-to-last, pop the last cell
+    if(path.length >= 2){
+      const [pr, pc] = path[path.length - 2];
+      if(pr === r && pc === c){
+        const popped = path.pop();
+        this.cellOwner[popped[0]][popped[1]] = -1;
+        this.lastDrawnCell = [r, c];
+        // No longer connected
+        const epSprites = this.endpointSprites[this.activeColor];
+        if(epSprites[0].connected || epSprites[1].connected){
+          epSprites[0].connected = false;
+          epSprites[1].connected = false;
+        }
+        Sfx.disconn();
+        this.redrawAll();
+        this.updateProgress();
+        return;
+      }
+    }
+
+    // Forward: target cell must be valid (empty, or another color's path that we'd overwrite, or our own ENDPOINT)
+    const owner = this.cellOwner[r][c];
+    const epColor = this.isEndpoint(r, c);
+
+    // If this is the OTHER endpoint of our active color, complete the connection
+    if(epColor === this.activeColor){
+      const [ep1, ep2] = this.endpoints[this.activeColor];
+      const startCell = path[0];
+      const isEp1Start = startCell[0] === ep1[0] && startCell[1] === ep1[1];
+      const targetEp = isEp1Start ? ep2 : ep1;
+      if(targetEp[0] === r && targetEp[1] === c){
+        // Connecting!
+        path.push([r, c]);
+        this.cellOwner[r][c] = this.activeColor;
+        this.lastDrawnCell = [r, c];
+        const epSprites = this.endpointSprites[this.activeColor];
+        epSprites[0].connected = true;
+        epSprites[1].connected = true;
+        this.pulseDot(epSprites[0]);
+        this.pulseDot(epSprites[1]);
+        Sfx.connect();
+        this.redrawAll();
+        this.updateProgress();
+        // Check win
+        this.checkWin();
+        return;
+      }
+    }
+
+    // Endpoint of a different color is a hard block
+    if(epColor >= 0 && epColor !== this.activeColor) return;
+
+    // If cell is owned by a different color, we overwrite (truncate that path) — classic Flow rule
+    if(owner >= 0 && owner !== this.activeColor){
+      this.truncatePathAt(owner, r, c);
+    }
+
+    // If cell is already part of OUR path (but not adjacent backtrack which we handled), don't allow self-cross
+    if(this.cellOwner[r][c] === this.activeColor) return;
+
+    // Add cell
+    path.push([r, c]);
+    this.cellOwner[r][c] = this.activeColor;
+    this.lastDrawnCell = [r, c];
+    this.moveCount++;
+    Sfx.draw();
+    this.redrawAll();
+    this.updateProgress();
+  }
+
+  onPointerUp(p){
+    this.activeColor = -1;
+    this.lastDrawnCell = null;
+  }
+
+  // Truncate another color's path: remove all cells starting from (r,c) onward
+  // (we're about to overwrite cell (r,c), so that color must give up everything from there)
+  truncatePathAt(colorIdx, r, c){
+    const path = this.playerPaths[colorIdx];
+    const idx = path.findIndex(([pr,pc]) => pr === r && pc === c);
+    if(idx < 0) return;
+    // Free cells from idx onward
+    for(let i = idx; i<path.length; i++){
+      this.cellOwner[path[i][0]][path[i][1]] = -1;
+    }
+    path.splice(idx);
+    // Mark not connected
+    const epSprites = this.endpointSprites[colorIdx];
+    if(epSprites[0].connected || epSprites[1].connected){
+      epSprites[0].connected = false;
+      epSprites[1].connected = false;
+    }
+  }
+
+  clearPath(colorIdx){
+    const path = this.playerPaths[colorIdx];
+    for(const [r,c] of path){
+      // Don't clear endpoints from cellOwner — they're always "owned" by their color
+      // Actually we should: cellOwner tracks who occupies the cell. Endpoints of colorIdx are still owned by colorIdx.
+      this.cellOwner[r][c] = -1;
+    }
+    this.playerPaths[colorIdx] = [];
+    const epSprites = this.endpointSprites[colorIdx];
+    epSprites[0].connected = false;
+    epSprites[1].connected = false;
+  }
+
+  redrawAll(){
+    this.pathLayer.clear();
+    const strokeW = Math.max(8, Math.floor(this.cellSize * 0.42));
+
+    for(let i=0; i<this.numColors; i++){
+      const path = this.playerPaths[i];
+      if(path.length < 2) continue;
+      const colorHex = FLOW_COLORS[i % FLOW_COLORS.length].hex;
+      // Soft halo (wider, lower alpha)
+      this.pathLayer.lineStyle(strokeW + 6, colorHex, 0.18);
+      this.drawPathPolyline(this.pathLayer, path);
+      // Main stroke
+      this.pathLayer.lineStyle(strokeW, colorHex, 1);
+      this.drawPathPolyline(this.pathLayer, path);
+    }
+  }
+
+  drawPathPolyline(g, path){
+    if(path.length < 2) return;
+    const points = path.map(([r,c]) => ({
+      x: this.boardX + c * this.cellSize + this.cellSize/2,
+      y: this.boardY + r * this.cellSize + this.cellSize/2,
+    }));
+    g.beginPath();
+    g.moveTo(points[0].x, points[0].y);
+    for(let i=1; i<points.length; i++){
+      g.lineTo(points[i].x, points[i].y);
+    }
+    g.strokePath();
+  }
+
+  updateProgress(){
+    if(!this.endpointSprites || !this.connectedText) return;  // not ready yet
+    let connected = 0;
+    let filled = 0;
+    for(let i=0; i<this.numColors; i++){
+      if(this.endpointSprites[i][0].connected) connected++;
+    }
+    for(let r=0; r<this.gridSize; r++){
+      for(let c=0; c<this.gridSize; c++){
+        if(this.cellOwner[r][c] >= 0) filled++;
+      }
+    }
+    this.connectedText.setText(connected + '/' + this.numColors);
+
+    // Progress bar (coverage)
+    this.progressBar.clear();
+    const ratio = filled / (this.gridSize * this.gridSize);
+    if(ratio > 0){
+      this.progressBar.fillStyle(C.success, 1);
+      this.progressBar.fillRoundedRect(this.progressBarX, this.progressBarY, this.progressBarW * ratio, this.progressBarH, 4);
+    }
+  }
+
+  checkWin(){
+    // All connected + all cells filled = perfect
+    let allConnected = true;
+    for(let i=0; i<this.numColors; i++){
+      if(!this.endpointSprites[i][0].connected){ allConnected = false; break; }
+    }
+    if(!allConnected) return;
+
+    let filled = 0;
+    for(let r=0; r<this.gridSize; r++){
+      for(let c=0; c<this.gridSize; c++){
+        if(this.cellOwner[r][c] >= 0) filled++;
+      }
+    }
+    const totalCells = this.gridSize * this.gridSize;
+    const isPerfect = filled === totalCells;
+
+    // We require all-connected AND full grid coverage to win
+    if(!isPerfect){
+      // All pipes connected but cells remain empty — show helpful hint
+      this.showAlmostHint(totalCells - filled);
+      return;
+    }
+
+    this.winLevel(true);
+  }
+
+  showAlmostHint(emptyCount){
+    if(this.almostHintShown) return;
+    this.almostHintShown = true;
+
+    // Show a tooltip near the top of the board
+    const cont = this.add.container(GW/2, 240).setDepth(250);
+    const w = 540, h = 70;
+    const g = this.add.graphics();
+    g.fillStyle(0x000000, 0.10); g.fillRoundedRect(-w/2+2, -h/2+3, w, h, 14);
+    g.fillStyle(C.primary, 1); g.fillRoundedRect(-w/2, -h/2, w, h, 14);
+    g.fillStyle(0xffffff, 0.10); g.fillRoundedRect(-w/2+2, -h/2+2, w-4, h/2, 12);
+    const txt = this.add.text(0, 0, `All pipes connected — fill ${emptyCount} more cell${emptyCount>1?'s':''} to win!`, {
+      fontSize:'19px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.white,
+    }).setOrigin(0.5);
+    cont.add([g, txt]);
+    cont.setScale(0.8).setAlpha(0);
+    this.tweens.add({ targets:cont, scale:1, alpha:1, duration:300, ease:'Back.easeOut' });
+
+    // Pulse empty cells gently
+    this.pulseEmptyCells();
+
+    // Auto-hide after 4 seconds
+    this.time.delayedCall(4000, () => {
+      if(!cont.active) return;
+      this.tweens.add({
+        targets: cont, alpha: 0, duration: 300,
+        onComplete: () => cont.destroy(),
+      });
+      this.almostHintShown = false;
+    });
+  }
+
+  pulseEmptyCells(){
+    const overlay = this.add.graphics().setDepth(7);
+    overlay.alpha = 0;
+    overlay.fillStyle(C.primary, 0.18);
+    for(let r=0; r<this.gridSize; r++){
+      for(let c=0; c<this.gridSize; c++){
+        if(this.cellOwner[r][c] === -1){
+          const x = this.boardX + c * this.cellSize + 2;
+          const y = this.boardY + r * this.cellSize + 2;
+          overlay.fillRoundedRect(x, y, this.cellSize - 4, this.cellSize - 4, 4);
+        }
+      }
+    }
+    this.tweens.add({
+      targets: overlay,
+      alpha: { from: 0, to: 1 },
+      duration: 500,
+      yoyo: true,
+      repeat: 3,
+      ease: 'Sine.easeInOut',
+      onComplete: () => overlay.destroy(),
+    });
+  }
+
+  showHelpPopup(){
+    const overlay = this.add.rectangle(GW/2, GH/2, GW, GH, 0x1a1d2e, 0.55).setDepth(500);
+    const cont = this.add.container(GW/2, GH/2).setDepth(501);
+    const w = 540, h = 460;
+    const g = this.add.graphics();
+    g.fillStyle(0x000000, 0.10); g.fillRoundedRect(-w/2+2, -h/2+4, w, h, 18);
+    g.fillStyle(C.bgPanel, 1); g.fillRoundedRect(-w/2, -h/2, w, h, 18);
+    g.lineStyle(2, C.primary, 0.4); g.strokeRoundedRect(-w/2, -h/2, w, h, 18);
+
+    const title = this.add.text(0, -180, 'How to Play', {
+      fontSize:'30px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0.5);
+
+    // Three rules with bullet
+    const rules = [
+      { num:'1', text:'Drag from a colored dot to its match' },
+      { num:'2', text:"Paths can't cross each other" },
+      { num:'3', text:'Cover every cell to win' },
+    ];
+    const ruleStartY = -100;
+    const ruleGap = 70;
+    const ruleEls = [];
+    rules.forEach((rule, i) => {
+      const y = ruleStartY + i * ruleGap;
+      const numBg = this.add.graphics();
+      numBg.fillStyle(C.primary, 1);
+      numBg.fillCircle(-w/2 + 50, y, 18);
+      const numTxt = this.add.text(-w/2 + 50, y, rule.num, {
+        fontSize:'20px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+        color:HC.white,
+      }).setOrigin(0.5);
+      const ruleTxt = this.add.text(-w/2 + 90, y, rule.text, {
+        fontSize:'19px', fontFamily:'"Segoe UI", Arial, sans-serif',
+        color:HC.text, wordWrap:{ width: w - 130 },
+      }).setOrigin(0, 0.5);
+      ruleEls.push(numBg, numTxt, ruleTxt);
+    });
+
+    // Replay tutorial button
+    const tutBtn = this.makePanelBtn(0, 130, 280, 56, 'REPLAY TUTORIAL', false, () => {
+      overlay.destroy(); cont.destroy();
+      this.exitTo('Tutorial');
+    });
+
+    // Close button (X) top right of popup
+    const closeBtn = this.add.text(w/2 - 24, -h/2 + 24, '×', {
+      fontSize:'34px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.textLight,
+    }).setOrigin(0.5).setInteractive({ useHandCursor: true });
+    closeBtn.on('pointerup', () => {
+      Sfx.tap();
+      this.tweens.add({
+        targets:[overlay, cont], alpha:0, duration:180,
+        onComplete: () => { overlay.destroy(); cont.destroy(); },
+      });
+    });
+
+    cont.add([g, title, ...ruleEls, tutBtn, closeBtn]);
+    cont.setScale(0.85).setAlpha(0);
+    overlay.setAlpha(0);
+    this.tweens.add({ targets:overlay, alpha:0.55, duration:200 });
+    this.tweens.add({ targets:cont, scale:1, alpha:1, duration:240, ease:'Back.easeOut' });
+  }
+
+  winLevel(perfect){
+    if(this.gameWon) return;
+    this.gameWon = true;
+
+    Sfx.victory();
+
+    // 3 stars on perfect coverage solve, 1 star otherwise
+    const stars = perfect ? 3 : 1;
+
+    const prevStars = Save.data.stars[this.lvlIdx] || 0;
+    if(stars > prevStars){
+      Save.data.stars[this.lvlIdx] = stars;
+    }
+    if(perfect) Save.data.perfect[this.lvlIdx] = true;
+    Save.data.lastLvl = Math.max(Save.data.lastLvl, this.lvlIdx);
+    Save.write();
+
+    this.spawnConfetti();
+    this.time.delayedCall(450, () => this.showWinPanel(stars));
+  }
+
+  spawnConfetti(){
+    const colorHexes = FLOW_COLORS.map(c => c.hex);
+    for(let i=0; i<70; i++){
+      const p = this.add.rectangle(
+        Phaser.Math.Between(60, GW-60), -20,
+        Phaser.Math.Between(8, 16), Phaser.Math.Between(8, 16),
+        colorHexes[i % colorHexes.length]
+      ).setDepth(300).setRotation(Phaser.Math.FloatBetween(0, Math.PI*2));
+      this.tweens.add({
+        targets: p,
+        y: GH + 50,
+        x: p.x + Phaser.Math.Between(-90, 90),
+        angle: Phaser.Math.Between(200, 560),
+        duration: Phaser.Math.Between(1300, 2600),
+        delay: Phaser.Math.Between(0, 700),
+        ease: 'Cubic.easeIn',
+        onComplete: () => p.destroy(),
+      });
+    }
+  }
+
+  showWinPanel(stars){
+    const overlay = this.add.rectangle(GW/2, GH/2, GW, GH, 0x1a1d2e, 0.55).setDepth(400);
+    overlay.setAlpha(0);
+    this.tweens.add({ targets:overlay, alpha:0.55, duration:280 });
+
+    const cont = this.add.container(GW/2, GH/2).setDepth(401);
+    const w = 560, h = 540;
+    const g = this.add.graphics();
+    g.fillStyle(0x000000, 0.10); g.fillRoundedRect(-w/2+2, -h/2+4, w, h, 22);
+    g.fillStyle(C.bgPanel, 1); g.fillRoundedRect(-w/2, -h/2, w, h, 22);
+    g.lineStyle(2, C.success, 0.6); g.strokeRoundedRect(-w/2, -h/2, w, h, 22);
+
+    const title = this.add.text(0, -210, 'Solved!', {
+      fontSize:'52px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0.5);
+
+    // Stars row
+    const sSize = 88, sGap = 18;
+    const starsY = -100;
+    const startX = -(3*sSize + 2*sGap)/2 + sSize/2;
+    const starImgs = [];
+    for(let i=0; i<3; i++){
+      const sx = startX + i * (sSize + sGap);
+      const earned = i < stars;
+      const star = this.add.image(sx, starsY, earned ? 'star_on' : 'star_off').setDisplaySize(sSize, sSize);
+      star.setScale(0);
+      starImgs.push(star);
+    }
+
+    // Divider
+    g.lineStyle(1.5, C.borderLt, 1);
+    g.lineBetween(-w/2+40, -10, w/2-40, -10);
+
+    // Stats
+    const stat1 = this.add.text(-100, 30, 'PIPES', {
+      fontSize:'14px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.textLight, letterSpacing:2,
+    }).setOrigin(0.5);
+    const stat1v = this.add.text(-100, 64, ''+this.numColors, {
+      fontSize:'32px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0.5);
+    const stat2 = this.add.text(100, 30, 'COVERAGE', {
+      fontSize:'14px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.textLight, letterSpacing:2,
+    }).setOrigin(0.5);
+    const stat2v = this.add.text(100, 64, '100%', {
+      fontSize:'32px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.success,
+    }).setOrigin(0.5);
+
+    // Buttons
+    const btnY = 170;
+    const btnGap = 16;
+    const btnW = 220, btnH = 68;
+    const isLastLevel = this.lvlIdx >= LEVELS.length - 1;
+    const menuCont = this.makePanelBtn(-(btnW+btnGap)/2, btnY, btnW, btnH, 'LEVELS', false, () => {
+      this.exitTo('Menu');
+    });
+    const nextLabel = isLastLevel ? 'DONE' : 'NEXT';
+    const nextCont = this.makePanelBtn((btnW+btnGap)/2, btnY, btnW, btnH, nextLabel, true, () => {
+      if(isLastLevel){
+        this.exitTo('Menu');
+      } else {
+        this.cameras.main.fadeOut(220, 10, 11, 20);
+        this.cameras.main.once('camerafadeoutcomplete', () => {
+          this.scene.start('Game', { lvlIdx: this.lvlIdx + 1 });
+        });
+      }
+    });
+
+    cont.add([g, title, ...starImgs, stat1, stat1v, stat2, stat2v, menuCont, nextCont]);
+    cont.setScale(0.7).setAlpha(0);
+    this.tweens.add({ targets:cont, scale:1, alpha:1, duration:380, ease:'Back.easeOut' });
+
+    starImgs.forEach((star, i) => {
+      const earned = i < stars;
+      this.time.delayedCall(450 + i*220, () => {
+        if(earned) Sfx.star();
+        this.tweens.add({
+          targets: star,
+          scale: sSize/64,
+          duration: 400,
+          ease: 'Back.easeOut',
+        });
+      });
+    });
+  }
+
+  makePanelBtn(cx, cy, w, h, label, primary, onClick){
+    const cont = this.add.container(cx, cy);
+    const g = this.add.graphics();
+    const fillCol = primary ? C.primary : C.bgPanel;
+    const strokeCol = primary ? C.primary : C.border;
+    g.fillStyle(fillCol, 1); g.fillRoundedRect(-w/2, -h/2, w, h, 14);
+    g.lineStyle(1.5, strokeCol, 1); g.strokeRoundedRect(-w/2, -h/2, w, h, 14);
+    const txt = this.add.text(0, 0, label, {
+      fontSize:'22px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color: primary ? HC.white : HC.text,
+    }).setOrigin(0.5);
+    cont.add([g, txt]);
+    g.setInteractive(new Phaser.Geom.Rectangle(-w/2, -h/2, w, h), Phaser.Geom.Rectangle.Contains);
+    g.on('pointerdown', () => this.tweens.add({targets:cont, scale:0.95, duration:50}));
+    g.on('pointerup', () => {
+      this.tweens.add({targets:cont, scale:1.0, duration:90});
+      Sfx.tap();
+      onClick && onClick();
+    });
+    return cont;
+  }
+
+  buildFooter(){
+    const footY = 1130;
+    const footH = 90;
+    const g = this.add.graphics().setDepth(20);
+    g.fillStyle(C.bgPanel, 1);
+    g.fillRect(0, footY, GW, footH + 60);
+    g.lineStyle(1, C.border, 1);
+    g.lineBetween(0, footY, GW, footY);
+
+    // Reset level
+    this.makeFooterButton(GW/2 - 110, footY + 50, 180, 56, 'CLEAR', () => {
+      for(let i=0; i<this.numColors; i++){
+        this.clearPath(i);
+      }
+      this.redrawAll();
+      this.updateProgress();
+      Sfx.tap();
+    });
+    // Restart fresh
+    this.makeFooterButton(GW/2 + 110, footY + 50, 180, 56, 'RETRY', () => {
+      this.cameras.main.fadeOut(180, 10, 11, 20);
+      this.cameras.main.once('camerafadeoutcomplete', () => {
+        this.scene.start('Game', { lvlIdx: this.lvlIdx });
+      });
+    });
+  }
+
+  makeFooterButton(cx, cy, w, h, label, onClick){
+    const cont = this.add.container(cx, cy).setDepth(21);
+    const g = this.add.graphics();
+    g.fillStyle(C.bgPanel, 1); g.fillRoundedRect(-w/2, -h/2, w, h, 12);
+    g.lineStyle(1.5, C.border, 1); g.strokeRoundedRect(-w/2, -h/2, w, h, 12);
+    const txt = this.add.text(0, 0, label, {
+      fontSize:'19px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.textMid, letterSpacing:2,
+    }).setOrigin(0.5);
+    cont.add([g, txt]);
+    g.setInteractive(new Phaser.Geom.Rectangle(-w/2, -h/2, w, h), Phaser.Geom.Rectangle.Contains);
+    g.on('pointerdown', () => this.tweens.add({targets:cont, scale:0.95, duration:50}));
+    g.on('pointerup', () => { this.tweens.add({targets:cont, scale:1.0, duration:90}); onClick && onClick(); });
+    return cont;
+  }
+
+  exitTo(sceneKey){
+    this.tweens.killAll();
+    this.cameras.main.fadeOut(220, 10, 11, 20);
+    this.cameras.main.once('camerafadeoutcomplete', () => this.scene.start(sceneKey));
+  }
+}
+
+// ============================================================================
+// TUTORIAL SCENE — guided 3x3 walkthrough
+// ============================================================================
+class TutorialScene extends Phaser.Scene {
+  constructor(){ super('Tutorial'); }
+
+  create(){
+    this.cameras.main.fadeIn(280, 10, 11, 20);
+    this.cameras.main.setBackgroundColor(HC.bg);
+
+    // Hard-coded tutorial level: 3x3 grid, 2 colors
+    // Layout:
+    //   R . B
+    //   . . .
+    //   R B .
+    this.gridSize = 3;
+    this.endpoints = [
+      [[0,0], [2,0]],  // Red - left column, simple straight
+      [[0,2], [2,1]],  // Blue - winds through 6 cells
+    ];
+    this.numColors = 2;
+    this.colors = [FLOW_COLORS[0], FLOW_COLORS[1]];  // Red, Blue
+
+    // Solution paths (used for hint/animation)
+    this.solutionPaths = [
+      [[0,0], [1,0], [2,0]],
+      [[0,2], [0,1], [1,1], [1,2], [2,2], [2,1]],
+    ];
+
+    // Player state
+    this.playerPaths = Array.from({length:this.numColors}, () => []);
+    this.cellOwner = Array.from({length:this.gridSize}, () => Array(this.gridSize).fill(-1));
+    this.activeColor = -1;
+    this.gameWon = false;
+    this.step = 0;  // 0=intro, 1=draw red, 2=draw blue, 3=done
+    this.endpointSprites = null;
+
+    // Build UI
+    this.buildBackground();
+    this.buildHeader();
+    this.buildBoard();
+
+    // Big tip panel at bottom
+    this.buildTipPanel();
+    this.buildSkipButton();
+
+    // Input
+    this.input.on('pointerdown', (p) => this.onPointerDown(p));
+    this.input.on('pointermove', (p) => this.onPointerMove(p));
+    this.input.on('pointerup', (p) => this.onPointerUp(p));
+
+    // Start the guided sequence (immediate, not delayed - delayedCall is unreliable on first frame)
+    this.startStep1();
+  }
+
+  buildBackground(){
+    const g = this.add.graphics();
+    g.fillStyle(C.bg, 1);
+    g.fillRect(0, 0, GW, GH);
+  }
+
+  buildHeader(){
+    const g = this.add.graphics().setDepth(20);
+    g.fillStyle(C.bgPanel, 1);
+    g.fillRect(0, 0, GW, 200);
+    g.lineStyle(1, C.border, 1);
+    g.lineBetween(0, 200, GW, 200);
+
+    this.add.text(GW/2, 60, 'TUTORIAL', {
+      fontSize:'18px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.primary, letterSpacing:4,
+    }).setOrigin(0.5).setDepth(21);
+    this.add.text(GW/2, 110, 'Learn How to Play', {
+      fontSize:'34px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0.5).setDepth(21);
+    this.stepIndicator = this.add.text(GW/2, 158, 'Step 1 of 2', {
+      fontSize:'15px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.textLight, letterSpacing:2,
+    }).setOrigin(0.5).setDepth(21);
+  }
+
+  buildBoard(){
+    // Tutorial board — bigger cells since only 3x3
+    const availSize = 540;
+    this.cellSize = Math.floor(availSize / this.gridSize);
+    const boardW = this.cellSize * this.gridSize;
+    this.boardX = GW/2 - boardW/2;
+    this.boardY = 290;
+
+    const padding = 16;
+    const bgG = this.add.graphics().setDepth(1);
+    bgG.fillStyle(0x000000, 0.04);
+    bgG.fillRoundedRect(this.boardX - padding + 1, this.boardY - padding + 3, boardW + padding*2, boardW + padding*2, 18);
+    bgG.fillStyle(C.bgPanel, 1);
+    bgG.fillRoundedRect(this.boardX - padding, this.boardY - padding, boardW + padding*2, boardW + padding*2, 18);
+    bgG.lineStyle(1.5, C.border, 1);
+    bgG.strokeRoundedRect(this.boardX - padding, this.boardY - padding, boardW + padding*2, boardW + padding*2, 18);
+
+    // Cells
+    const cellG = this.add.graphics().setDepth(2);
+    for(let r=0; r<this.gridSize; r++){
+      for(let c=0; c<this.gridSize; c++){
+        const x = this.boardX + c*this.cellSize;
+        const y = this.boardY + r*this.cellSize;
+        cellG.fillStyle(C.cellInner, 1);
+        cellG.fillRect(x+1, y+1, this.cellSize-2, this.cellSize-2);
+      }
+    }
+    // Grid lines
+    const gridG = this.add.graphics().setDepth(3);
+    gridG.lineStyle(1.5, C.border, 1);
+    for(let i=0; i<=this.gridSize; i++){
+      gridG.lineBetween(this.boardX + i*this.cellSize, this.boardY, this.boardX + i*this.cellSize, this.boardY + boardW);
+      gridG.lineBetween(this.boardX, this.boardY + i*this.cellSize, this.boardX + boardW, this.boardY + i*this.cellSize);
+    }
+
+    this.pathLayer = this.add.graphics().setDepth(4);
+    this.dotLayer = this.add.container(0, 0).setDepth(5);
+    this.hintLayer = this.add.container(0, 0).setDepth(15);
+
+    // Endpoint dots
+    this.endpointSprites = [];
+    for(let i=0; i<this.endpoints.length; i++){
+      const [a, b] = this.endpoints[i];
+      const colorHex = this.colors[i].hex;
+      this.endpointSprites.push([
+        this.makeDot(a[0], a[1], colorHex),
+        this.makeDot(b[0], b[1], colorHex),
+      ]);
+    }
+  }
+
+  makeDot(r, c, colorHex){
+    const x = this.boardX + c * this.cellSize + this.cellSize/2;
+    const y = this.boardY + r * this.cellSize + this.cellSize/2;
+    const radius = this.cellSize * 0.36;
+    const cont = this.add.container(x, y);
+    cont.gridR = r; cont.gridC = c; cont.colorHex = colorHex;
+    const g = this.add.graphics();
+    g.fillStyle(colorHex, 0.18); g.fillCircle(0, 0, radius * 1.18);
+    g.fillStyle(colorHex, 1); g.fillCircle(0, 0, radius);
+    g.fillStyle(0xffffff, 0.18); g.fillCircle(-radius*0.25, -radius*0.30, radius*0.30);
+    cont.add(g);
+    cont.connected = false;
+    this.dotLayer.add(cont);
+    return cont;
+  }
+
+  buildTipPanel(){
+    const py = 980;
+    const pw = GW - 80;
+    const ph = 160;
+    const cont = this.add.container(GW/2, py + ph/2).setDepth(20);
+    const g = this.add.graphics();
+    g.fillStyle(0x000000, 0.06); g.fillRoundedRect(-pw/2+2, -ph/2+4, pw, ph, 18);
+    g.fillStyle(C.bgPanel, 1); g.fillRoundedRect(-pw/2, -ph/2, pw, ph, 18);
+    g.lineStyle(2, C.primary, 0.4); g.strokeRoundedRect(-pw/2, -ph/2, pw, ph, 18);
+
+    this.tipIcon = this.add.text(-pw/2 + 50, -ph/2 + 38, '👆', {
+      fontSize:'36px',
+    }).setOrigin(0.5);
+
+    this.tipTitle = this.add.text(-pw/2 + 95, -ph/2 + 38, '', {
+      fontSize:'24px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.text,
+    }).setOrigin(0, 0.5);
+
+    this.tipBody = this.add.text(0, 18, '', {
+      fontSize:'19px', fontFamily:'"Segoe UI", Arial, sans-serif',
+      color:HC.textMid, wordWrap:{ width:pw - 60 }, align:'center',
+    }).setOrigin(0.5);
+
+    cont.add([g, this.tipIcon, this.tipTitle, this.tipBody]);
+    this.tipPanel = cont;
+  }
+
+  buildSkipButton(){
+    const cont = this.add.container(GW/2, 1190).setDepth(20);
+    const w = 200, h = 50;
+    const g = this.add.graphics();
+    g.fillStyle(C.bgPanel, 1); g.fillRoundedRect(-w/2, -h/2, w, h, 12);
+    g.lineStyle(1.5, C.border, 1); g.strokeRoundedRect(-w/2, -h/2, w, h, 12);
+    const txt = this.add.text(0, 0, 'SKIP TUTORIAL', {
+      fontSize:'15px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.textMid, letterSpacing:2,
+    }).setOrigin(0.5);
+    cont.add([g, txt]);
+    g.setInteractive(new Phaser.Geom.Rectangle(-w/2, -h/2, w, h), Phaser.Geom.Rectangle.Contains);
+    g.on('pointerdown', () => this.tweens.add({targets:cont, scale:0.95, duration:50}));
+    g.on('pointerup', () => {
+      this.tweens.add({targets:cont, scale:1.0, duration:90});
+      Sfx.tap();
+      this.completeTutorial(true);
+    });
+  }
+
+  setTip(icon, title, body){
+    this.tipIcon.setText(icon);
+    this.tipTitle.setText(title);
+    this.tipBody.setText(body);
+    // Subtle re-entrance animation
+    this.tweens.add({
+      targets: this.tipPanel,
+      scale: { from: 0.96, to: 1 },
+      duration: 260,
+      ease: 'Back.easeOut',
+    });
+  }
+
+  setStepIndicator(n){
+    this.stepIndicator.setText(`Step ${n} of 2`);
+  }
+
+  // === Step 1: Draw the Red pipe ===
+  startStep1(){
+    this.step = 1;
+    this.setStepIndicator(1);
+    this.setTip('👆', 'Drag from a Red dot', 'Touch a red dot and drag to the other red dot.');
+    this.showHintForColor(0);
+  }
+
+  // === Step 2: Draw the Blue pipe (must wind to fill cells) ===
+  startStep2(){
+    this.step = 2;
+    this.setStepIndicator(2);
+    this.setTip('🎯', 'Now connect Blue', 'Wind through the empty cells — every cell must be covered to win.');
+    this.showHintForColor(1);
+  }
+
+  // === Step 3: Done! ===
+  finishTutorial(){
+    this.step = 3;
+    this.gameWon = true;
+    Sfx.victory();
+    this.setTip('🎉', "You've Got It!", "All pipes connected and every cell filled. That's how you win every level.");
+    this.spawnConfetti();
+
+    // Show "Start Playing" button (replaces skip button)
+    const cont = this.add.container(GW/2, 1190).setDepth(21);
+    const w = 320, h = 64;
+    const g = this.add.graphics();
+    g.fillStyle(C.primaryD, 1); g.fillRoundedRect(-w/2, -h/2+4, w, h, 14);
+    g.fillStyle(C.primary, 1); g.fillRoundedRect(-w/2, -h/2, w, h, 14);
+    g.fillStyle(0xffffff, 0.12); g.fillRoundedRect(-w/2+2, -h/2+2, w-4, h/2, 12);
+    const txt = this.add.text(0, 0, 'START PLAYING', {
+      fontSize:'22px', fontFamily:'"Segoe UI", Arial, sans-serif', fontStyle:'bold',
+      color:HC.white, stroke:'#000000', strokeThickness:2,
+    }).setOrigin(0.5);
+    cont.add([g, txt]);
+    cont.setScale(0).setAlpha(0);
+    this.tweens.add({ targets:cont, scale:1, alpha:1, duration:300, ease:'Back.easeOut' });
+    g.setInteractive(new Phaser.Geom.Rectangle(-w/2, -h/2, w, h), Phaser.Geom.Rectangle.Contains);
+    g.on('pointerdown', () => this.tweens.add({targets:cont, scale:0.95, duration:50}));
+    g.on('pointerup', () => {
+      this.tweens.add({targets:cont, scale:1.0, duration:90});
+      Sfx.tap();
+      this.completeTutorial(false);
+    });
+  }
+
+  completeTutorial(skipped){
+    Save.data.tutDone = true;
+    Save.write();
+    this.tweens.killAll();
+    this.cameras.main.fadeOut(260, 10, 11, 20);
+    this.cameras.main.once('camerafadeoutcomplete', () => {
+      this.scene.start('Menu');
+    });
+  }
+
+  // Show an animated finger pointer following the solution path for a color
+  showHintForColor(colorIdx){
+    this.clearHints();
+
+    const path = this.solutionPaths[colorIdx];
+    const colorHex = this.colors[colorIdx].hex;
+
+    // Pulse the starting dot
+    const startDot = this.endpointSprites[colorIdx][0];
+    this.tweens.add({
+      targets: startDot,
+      scale: { from: 1, to: 1.18 },
+      duration: 600,
+      yoyo: true,
+      repeat: -1,
+      ease: 'Sine.easeInOut',
+    });
+    this.hintPulseTarget = startDot;
+
+    // Animate ghost path being drawn slowly along the solution
+    const ghostG = this.add.graphics().setDepth(6);
+    ghostG.alpha = 0.5;
+    this.hintLayer.add(ghostG);
+
+    const drawGhost = (progress) => {
+      ghostG.clear();
+      const strokeW = Math.max(8, Math.floor(this.cellSize * 0.32));
+      const points = path.map(([r,c]) => ({
+        x: this.boardX + c * this.cellSize + this.cellSize/2,
+        y: this.boardY + r * this.cellSize + this.cellSize/2,
+      }));
+      const totalSegments = points.length - 1;
+      const fullSegs = Math.floor(progress * totalSegments);
+      const partial = progress * totalSegments - fullSegs;
+
+      ghostG.lineStyle(strokeW + 4, colorHex, 0.18);
+      ghostG.beginPath();
+      ghostG.moveTo(points[0].x, points[0].y);
+      for(let i=1; i<=fullSegs; i++){
+        ghostG.lineTo(points[i].x, points[i].y);
+      }
+      if(fullSegs < totalSegments){
+        const a = points[fullSegs], b = points[fullSegs+1];
+        ghostG.lineTo(a.x + (b.x - a.x)*partial, a.y + (b.y - a.y)*partial);
+      }
+      ghostG.strokePath();
+
+      ghostG.lineStyle(strokeW, colorHex, 0.55);
+      ghostG.beginPath();
+      ghostG.moveTo(points[0].x, points[0].y);
+      for(let i=1; i<=fullSegs; i++){
+        ghostG.lineTo(points[i].x, points[i].y);
+      }
+      if(fullSegs < totalSegments){
+        const a = points[fullSegs], b = points[fullSegs+1];
+        ghostG.lineTo(a.x + (b.x - a.x)*partial, a.y + (b.y - a.y)*partial);
+      }
+      ghostG.strokePath();
+    };
+
+    // Animated finger
+    const finger = this.add.text(0, 0, '👆', { fontSize:'56px' }).setOrigin(0.5).setDepth(20);
+    this.hintLayer.add(finger);
+    const startPoint = path[0];
+    finger.x = this.boardX + startPoint[1] * this.cellSize + this.cellSize/2;
+    finger.y = this.boardY + startPoint[0] * this.cellSize + this.cellSize/2 + 10;
+
+    const updateFinger = (progress) => {
+      const totalSegments = path.length - 1;
+      const fullSegs = Math.floor(progress * totalSegments);
+      const partial = progress * totalSegments - fullSegs;
+      const i = Math.min(fullSegs, totalSegments - 1);
+      const a = path[i], b = path[Math.min(i+1, path.length-1)];
+      const ax = this.boardX + a[1] * this.cellSize + this.cellSize/2;
+      const ay = this.boardY + a[0] * this.cellSize + this.cellSize/2;
+      const bx = this.boardX + b[1] * this.cellSize + this.cellSize/2;
+      const by = this.boardY + b[0] * this.cellSize + this.cellSize/2;
+      const t = fullSegs >= totalSegments ? 1 : partial;
+      finger.x = ax + (bx - ax) * t;
+      finger.y = ay + (by - ay) * t + 10;
+    };
+
+    // Loop the demo: 0 -> 1 over 2.5s, hold 0.5s, fade out 0.4s, restart
+    const demoTween = this.tweens.add({
+      targets: { p: 0 },
+      p: 1,
+      duration: 2500,
+      ease: 'Cubic.easeInOut',
+      delay: 300,
+      onUpdate: (tw, target) => {
+        drawGhost(target.p);
+        updateFinger(target.p);
+      },
+      onComplete: () => {
+        this.time.delayedCall(700, () => {
+          this.tweens.add({
+            targets: [ghostG, finger],
+            alpha: 0,
+            duration: 400,
+            onComplete: () => {
+              if(!ghostG.active) return;
+              ghostG.alpha = 0.5;
+              finger.alpha = 1;
+              // Reset and replay
+              if(this.step === colorIdx + 1 && !this.gameWon){
+                drawGhost(0);
+                this.time.delayedCall(400, () => {
+                  if(this.step === colorIdx + 1 && !this.gameWon){
+                    // Re-trigger this method
+                    ghostG.destroy();
+                    finger.destroy();
+                    this.tweens.killTweensOf(this.hintPulseTarget);
+                    this.showHintForColor(colorIdx);
+                  }
+                });
+              }
+            },
+          });
+        });
+      },
+    });
+
+    this.activeDemoTween = demoTween;
+    this.activeGhostG = ghostG;
+    this.activeFinger = finger;
+  }
+
+  clearHints(){
+    if(this.activeDemoTween) this.activeDemoTween.stop();
+    if(this.activeGhostG && this.activeGhostG.active) this.activeGhostG.destroy();
+    if(this.activeFinger && this.activeFinger.active) this.activeFinger.destroy();
+    if(this.hintPulseTarget){
+      this.tweens.killTweensOf(this.hintPulseTarget);
+      this.hintPulseTarget.setScale(1);
+    }
+    this.activeDemoTween = null;
+    this.activeGhostG = null;
+    this.activeFinger = null;
+  }
+
+  // === Input handling — same logic as GameScene but step-aware ===
+  cellAtPointer(p){
+    const px = p.worldX, py = p.worldY;
+    if(px < this.boardX || px >= this.boardX + this.cellSize * this.gridSize) return null;
+    if(py < this.boardY || py >= this.boardY + this.cellSize * this.gridSize) return null;
+    return [Math.floor((py - this.boardY) / this.cellSize), Math.floor((px - this.boardX) / this.cellSize)];
+  }
+
+  isEndpoint(r, c){
+    for(let i=0; i<this.endpoints.length; i++){
+      const [a, b] = this.endpoints[i];
+      if((a[0]===r && a[1]===c) || (b[0]===r && b[1]===c)) return i;
+    }
+    return -1;
+  }
+
+  onPointerDown(p){
+    if(this.gameWon || this.step === 0) return;
+    const cell = this.cellAtPointer(p);
+    if(!cell) return;
+    const [r, c] = cell;
+    Sfx.resume();
+
+    const epColor = this.isEndpoint(r, c);
+    if(epColor >= 0){
+      // Only allow drawing the color we're currently on
+      const expectedColor = this.step - 1;
+      if(epColor !== expectedColor){
+        // Wrong color — ignore politely
+        Sfx.invalid();
+        return;
+      }
+      this.clearPath(epColor);
+      this.activeColor = epColor;
+      this.playerPaths[epColor] = [[r, c]];
+      this.cellOwner[r][c] = epColor;
+      this.lastDrawnCell = [r, c];
+      Sfx.start();
+      this.clearHints();  // hide demo when player starts drawing
+      this.redrawAll();
+      return;
+    }
+
+    // Tap on existing path -> truncate
+    const owner = this.cellOwner[r][c];
+    if(owner >= 0){
+      const path = this.playerPaths[owner];
+      const idx = path.findIndex(([pr,pc]) => pr === r && pc === c);
+      if(idx >= 0){
+        for(let i = idx+1; i<path.length; i++){
+          this.cellOwner[path[i][0]][path[i][1]] = -1;
+        }
+        path.splice(idx+1);
+        this.activeColor = owner;
+        this.lastDrawnCell = [r, c];
+        const epSprites = this.endpointSprites[owner];
+        if(epSprites[0].connected){
+          epSprites[0].connected = false; epSprites[1].connected = false;
+        }
+        this.redrawAll();
+      }
+    }
+  }
+
+  onPointerMove(p){
+    if(this.activeColor < 0 || this.gameWon) return;
+    const cell = this.cellAtPointer(p);
+    if(!cell) return;
+    const [r, c] = cell;
+    if(!this.lastDrawnCell) return;
+    const [lr, lc] = this.lastDrawnCell;
+    if(r === lr && c === lc) return;
+
+    const adj = (Math.abs(r - lr) === 1 && c === lc) || (Math.abs(c - lc) === 1 && r === lr);
+    if(!adj) return;
+
+    const path = this.playerPaths[this.activeColor];
+
+    // Backtrack
+    if(path.length >= 2){
+      const [pr, pc] = path[path.length - 2];
+      if(pr === r && pc === c){
+        const popped = path.pop();
+        this.cellOwner[popped[0]][popped[1]] = -1;
+        this.lastDrawnCell = [r, c];
+        const epSprites = this.endpointSprites[this.activeColor];
+        if(epSprites[0].connected){
+          epSprites[0].connected = false; epSprites[1].connected = false;
+        }
+        Sfx.disconn();
+        this.redrawAll();
+        return;
+      }
+    }
+
+    const owner = this.cellOwner[r][c];
+    const epColor = this.isEndpoint(r, c);
+
+    // Connecting
+    if(epColor === this.activeColor){
+      const [ep1, ep2] = this.endpoints[this.activeColor];
+      const startCell = path[0];
+      const isEp1Start = startCell[0] === ep1[0] && startCell[1] === ep1[1];
+      const targetEp = isEp1Start ? ep2 : ep1;
+      if(targetEp[0] === r && targetEp[1] === c){
+        path.push([r, c]);
+        this.cellOwner[r][c] = this.activeColor;
+        this.lastDrawnCell = [r, c];
+        const epSprites = this.endpointSprites[this.activeColor];
+        epSprites[0].connected = true;
+        epSprites[1].connected = true;
+        Sfx.connect();
+        this.redrawAll();
+        // Check for tutorial step completion
+        this.onConnectionComplete(this.activeColor);
+        return;
+      }
+    }
+
+    // Other endpoint blocks
+    if(epColor >= 0 && epColor !== this.activeColor) return;
+
+    // Other color overwrite
+    if(owner >= 0 && owner !== this.activeColor){
+      this.truncatePathAt(owner, r, c);
+    }
+    if(this.cellOwner[r][c] === this.activeColor) return;
+
+    path.push([r, c]);
+    this.cellOwner[r][c] = this.activeColor;
+    this.lastDrawnCell = [r, c];
+    Sfx.draw();
+    this.redrawAll();
+  }
+
+  onPointerUp(p){
+    this.activeColor = -1;
+    this.lastDrawnCell = null;
+  }
+
+  truncatePathAt(colorIdx, r, c){
+    const path = this.playerPaths[colorIdx];
+    const idx = path.findIndex(([pr,pc]) => pr === r && pc === c);
+    if(idx < 0) return;
+    for(let i = idx; i<path.length; i++){
+      this.cellOwner[path[i][0]][path[i][1]] = -1;
+    }
+    path.splice(idx);
+    const epSprites = this.endpointSprites[colorIdx];
+    if(epSprites[0].connected){
+      epSprites[0].connected = false; epSprites[1].connected = false;
+    }
+  }
+
+  clearPath(colorIdx){
+    const path = this.playerPaths[colorIdx];
+    for(const [r,c] of path){ this.cellOwner[r][c] = -1; }
+    this.playerPaths[colorIdx] = [];
+    const epSprites = this.endpointSprites[colorIdx];
+    epSprites[0].connected = false; epSprites[1].connected = false;
+  }
+
+  redrawAll(){
+    this.pathLayer.clear();
+    const strokeW = Math.max(8, Math.floor(this.cellSize * 0.42));
+    for(let i=0; i<this.numColors; i++){
+      const path = this.playerPaths[i];
+      if(path.length < 2) continue;
+      const colorHex = this.colors[i].hex;
+      const points = path.map(([r,c]) => ({
+        x: this.boardX + c * this.cellSize + this.cellSize/2,
+        y: this.boardY + r * this.cellSize + this.cellSize/2,
+      }));
+      this.pathLayer.lineStyle(strokeW + 6, colorHex, 0.18);
+      this.pathLayer.beginPath();
+      this.pathLayer.moveTo(points[0].x, points[0].y);
+      for(let j=1; j<points.length; j++) this.pathLayer.lineTo(points[j].x, points[j].y);
+      this.pathLayer.strokePath();
+      this.pathLayer.lineStyle(strokeW, colorHex, 1);
+      this.pathLayer.beginPath();
+      this.pathLayer.moveTo(points[0].x, points[0].y);
+      for(let j=1; j<points.length; j++) this.pathLayer.lineTo(points[j].x, points[j].y);
+      this.pathLayer.strokePath();
+    }
+  }
+
+  onConnectionComplete(colorIdx){
+    if(colorIdx === 0 && this.step === 1){
+      // Red done. Move to step 2.
+      this.startStep2();
+    } else if(colorIdx === 1 && this.step === 2){
+      // Blue done. Check if all cells filled.
+      let filled = 0;
+      for(let r=0; r<this.gridSize; r++){
+        for(let c=0; c<this.gridSize; c++){
+          if(this.cellOwner[r][c] >= 0) filled++;
+        }
+      }
+      if(filled === this.gridSize * this.gridSize){
+        this.finishTutorial();
+      } else {
+        this.setTip('💡', 'Almost there!', `Path Blue must wind through every empty cell. ${this.gridSize*this.gridSize - filled} cells still need to be covered.`);
+      }
+    }
+  }
+
+  spawnConfetti(){
+    const colorHexes = FLOW_COLORS.map(c => c.hex);
+    for(let i=0; i<70; i++){
+      const p = this.add.rectangle(
+        Phaser.Math.Between(60, GW-60), -20,
+        Phaser.Math.Between(8, 16), Phaser.Math.Between(8, 16),
+        colorHexes[i % colorHexes.length]
+      ).setDepth(300).setRotation(Phaser.Math.FloatBetween(0, Math.PI*2));
+      this.tweens.add({
+        targets: p, y: GH + 50,
+        x: p.x + Phaser.Math.Between(-90, 90),
+        angle: Phaser.Math.Between(200, 560),
+        duration: Phaser.Math.Between(1300, 2600),
+        delay: Phaser.Math.Between(0, 700),
+        ease: 'Cubic.easeIn',
+        onComplete: () => p.destroy(),
+      });
+    }
+  }
+}
+
+// ============================================================================
+// LAUNCH
+// ============================================================================
+const config = {
+  type: Phaser.AUTO,
+  width: GW,
+  height: GH,
+  parent: 'game-root',
+  backgroundColor: HC.bg,
+  scale: {
+    mode: Phaser.Scale.FIT,
+    autoCenter: Phaser.Scale.CENTER_BOTH,
+    parent: 'game-root',
+    expandParent: false,
+    autoRound: true,
+  },
+  scene: [BootScene, MenuScene, TutorialScene, GameScene],
+  input: { activePointers: 3 },
+  render: { antialias: true, pixelArt: false },
+};
+
+window.game = new Phaser.Game(config);
+
+function flowRefreshScale(){
+  if(!window.game || !window.game.scale) return;
+  window.game.scale.refresh();
+}
+window.addEventListener('resize', flowRefreshScale, { passive: true });
+window.addEventListener('orientationchange', () => { setTimeout(flowRefreshScale, 150); });
+if(window.visualViewport){
+  window.visualViewport.addEventListener('resize', flowRefreshScale, { passive: true });
+}
+
+document.addEventListener('visibilitychange', () => {
+  if(!window.game) return;
+  document.hidden ? window.game.loop.stop() : window.game.loop.start();
+});
+
+const erosPlay = {
+  init()         { window.parent?.postMessage({ type:'erosplay_init' }, '*'); },
+  gameplayStart(){ window.parent?.postMessage({ type:'erosplay_gameplayStart' }, '*'); },
+  gameplayStop() { window.parent?.postMessage({ type:'erosplay_gameplayStop' }, '*'); },
+  submitScore(s) { window.parent?.postMessage({ type:'erosplay_score', score:s }, '*'); },
+};
+window.addEventListener('message', e => {
+  if(e.data?.type === 'erosplay_mute')   Sfx.muted = true;
+  if(e.data?.type === 'erosplay_resume') Sfx.muted = !Save.data?.sound;
+});
+erosPlay.init();
+</script>
+</body>
+</html>
